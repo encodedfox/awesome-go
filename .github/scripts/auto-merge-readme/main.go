@@ -4,7 +4,16 @@
 //
 // It never checks out or runs pull request code. Everything it knows comes
 // from the GitHub API. Any doubt (unexpected diff, API error, missing data)
-// means the pull request is skipped and left for a human.
+// means the pull request is skipped and left for a human. A merge refused
+// with 403 (the workflow token cannot merge it) is also reported as a skip
+// that needs a manual merge and does not fail the run; it is shown as a
+// ::warning annotation and in the job summary so it does not go unnoticed.
+// Any other merge error fails the run.
+//
+// The "Post quality report" check must also belong to the latest trusted
+// evaluation of the head: while a PR Quality Checks or PR Quality Report run for
+// it is in flight, or the report has not caught up with the latest checks run,
+// the pull request is skipped.
 //
 // Environment:
 //
@@ -13,6 +22,8 @@
 //	DRY_RUN            "false" to merge; anything else only reports
 //	PR_NUMBERS         optional space separated list; defaults to all open PRs
 //	HEAD_SHA           optional; only the open PR with this head is evaluated
+//	REPORT_TITLE       optional; run name of a PR Quality Report run. Its head SHA
+//	                   replaces HEAD_SHA, and an invalid title evaluates nothing
 //	REPLAY             "true" (dry run only) evaluates already merged PRs as of
 //	                   their merge time, to check the rules against history
 package main
@@ -20,6 +31,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -30,8 +42,9 @@ import (
 	"time"
 )
 
-// "Post quality report" carries the blocking quality and diff checks from
-// PR Quality Checks, so it must have run and passed, not just be absent.
+// "Post quality report" is the check run created by the PR Quality Report
+// workflow from the blocking quality and diff checks, so it must have run and
+// passed, not just be absent.
 var requiredChecks = []string{"Running test", "Post quality report"}
 
 const selfCheck = "Auto-merge README PRs"
@@ -39,6 +52,24 @@ const selfCheck = "Auto-merge README PRs"
 type client struct {
 	token, repo string
 	http        *http.Client
+}
+
+// apiError is a non-2xx answer from the GitHub API.
+type apiError struct {
+	Method, Path string
+	Status       int
+	Body         string
+}
+
+func (e *apiError) Error() string {
+	return fmt.Sprintf("%s %s: %d %s", e.Method, e.Path, e.Status, e.Body)
+}
+
+// mergeSkippable reports whether a merge error is a 403, meaning the token
+// is not allowed to merge and a maintainer has to do it.
+func mergeSkippable(err error) bool {
+	var ae *apiError
+	return errors.As(err, &ae) && ae.Status == http.StatusForbidden
 }
 
 func (c *client) do(method, path string, body, out any) error {
@@ -73,7 +104,7 @@ func (c *client) do(method, path string, body, out any) error {
 		return err
 	}
 	if resp.StatusCode/100 != 2 {
-		return fmt.Errorf("%s %s: %d %s", method, path, resp.StatusCode, strings.TrimSpace(string(data)))
+		return &apiError{method, path, resp.StatusCode, strings.TrimSpace(string(data))}
 	}
 	if out != nil {
 		return json.Unmarshal(data, out)
@@ -110,6 +141,43 @@ func (c *client) pulls(head string) ([]int, error) {
 		}
 	}
 	return nil, fmt.Errorf("too many open pull requests")
+}
+
+// workflowRuns lists runs of one workflow file, naming them name.
+func (c *client) workflowRuns(file, name, query string) ([]workflowRun, error) {
+	var out struct {
+		Runs []struct {
+			DisplayTitle string    `json:"display_title"`
+			HeadSHA      string    `json:"head_sha"`
+			Status       string    `json:"status"`
+			UpdatedAt    time.Time `json:"updated_at"`
+		} `json:"workflow_runs"`
+	}
+	path := fmt.Sprintf("/repos/%s/actions/workflows/%s/runs?per_page=100&%s", c.repo, file, query)
+	if err := c.do("GET", path, nil, &out); err != nil {
+		return nil, err
+	}
+	runs := make([]workflowRun, len(out.Runs))
+	for i, r := range out.Runs {
+		runs[i] = workflowRun{name, r.DisplayTitle, r.HeadSHA, r.Status, r.UpdatedAt}
+	}
+	return runs, nil
+}
+
+// qualityRuns returns the runs of the PR Quality Checks workflow for head and
+// the recent runs of the PR Quality Report workflow. The report runs have the
+// tip of main as head SHA, so they cannot be filtered by head and are matched
+// by run name instead; the ones still in flight are the newest.
+func (c *client) qualityRuns(head string) ([]workflowRun, error) {
+	checks, err := c.workflowRuns("pr-quality-check.yaml", qualityChecksWorkflow, "head_sha="+url.QueryEscape(head))
+	if err != nil {
+		return nil, err
+	}
+	reports, err := c.workflowRuns("pr-quality-report.yaml", qualityReportWorkflow, "event=workflow_run")
+	if err != nil {
+		return nil, err
+	}
+	return append(checks, reports...), nil
 }
 
 func (c *client) maintainer(cache map[string]bool) func(string) (bool, error) {
@@ -225,9 +293,11 @@ func (c *client) evaluate(n int, now time.Time, perms map[string]bool, replay bo
 	var cr struct {
 		Total int `json:"total_count"`
 		Runs  []struct {
-			Name       string `json:"name"`
-			Status     string `json:"status"`
-			Conclusion string `json:"conclusion"`
+			ID         int64     `json:"id"`
+			Name       string    `json:"name"`
+			Status     string    `json:"status"`
+			Conclusion string    `json:"conclusion"`
+			StartedAt  time.Time `json:"started_at"`
 		} `json:"check_runs"`
 	}
 	if err := c.do("GET", fmt.Sprintf("/repos/%s/commits/%s/check-runs?per_page=100", c.repo, head), nil, &cr); err != nil {
@@ -238,10 +308,21 @@ func (c *client) evaluate(n int, now time.Time, perms map[string]bool, replay bo
 	}
 	runs := make([]checkRun, len(cr.Runs))
 	for i, r := range cr.Runs {
-		runs[i] = checkRun{r.Name, r.Status, r.Conclusion}
+		runs[i] = checkRun{r.ID, r.Name, r.Status, r.Conclusion, r.StartedAt}
 	}
 	if err := checksGreen(runs, requiredChecks, selfCheck); err != nil {
 		return "", err
+	}
+	// A replay looks at merged history, from before the report workflow
+	// existed, so there is no evaluation to wait for.
+	if !replay {
+		wr, err := c.qualityRuns(head)
+		if err != nil {
+			return "", err
+		}
+		if err := evaluationPending(wr, runs, head); err != nil {
+			return "", err
+		}
 	}
 	var st struct {
 		State string `json:"state"`
@@ -270,6 +351,16 @@ func main() {
 		os.Exit(1)
 	}
 
+	head := os.Getenv("HEAD_SHA")
+	if title := os.Getenv("REPORT_TITLE"); title != "" {
+		sha, ok := reportHeadSHA(title)
+		if !ok {
+			fmt.Printf("run name %q does not name a pull request head, nothing to evaluate\n", title)
+			return
+		}
+		head = sha
+	}
+
 	var nums []int
 	if s := strings.Fields(os.Getenv("PR_NUMBERS")); len(s) > 0 {
 		for _, f := range s {
@@ -282,7 +373,7 @@ func main() {
 		}
 	} else {
 		var err error
-		if nums, err = c.pulls(os.Getenv("HEAD_SHA")); err != nil {
+		if nums, err = c.pulls(head); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -290,6 +381,7 @@ func main() {
 
 	perms := map[string]bool{}
 	merged, failed := 0, false
+	var manual []manualMerge
 	for _, n := range nums {
 		head, err := c.evaluate(n, time.Now().UTC(), perms, replay)
 		if err != nil {
@@ -303,6 +395,11 @@ func main() {
 		// Passing sha makes GitHub refuse the merge if a new commit landed
 		// after the checks above.
 		if err := c.do("PUT", fmt.Sprintf("/repos/%s/pulls/%d/merge", c.repo, n), map[string]string{"sha": head, "merge_method": "squash"}, nil); err != nil {
+			if mergeSkippable(err) {
+				fmt.Printf("#%d: skipped, needs a manual merge (the workflow token cannot merge this PR: %v)\n", n, err)
+				manual = append(manual, manualMerge{n, err.Error()})
+				continue
+			}
 			fmt.Printf("#%d: merge failed, %v\n", n, err)
 			failed = true
 			continue
@@ -316,7 +413,27 @@ func main() {
 			f.Close()
 		}
 	}
+	ann, sum := manualMergeReport(manual)
+	fmt.Print(ann)
+	if path := os.Getenv("GITHUB_STEP_SUMMARY"); path != "" && sum != "" {
+		if err := appendFile(path, sum); err != nil {
+			fmt.Fprintf(os.Stderr, "summary: %v\n", err)
+		}
+	}
 	if failed {
 		os.Exit(1)
 	}
+}
+
+// appendFile appends text to the file at path, creating it if needed.
+func appendFile(path, text string) error {
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.WriteString(text); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }
